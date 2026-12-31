@@ -1,0 +1,12 @@
+# Rust
+target/
+# Local settings, logs and secrets
+config.toml
+data/
+state/
+reports/
+.env
+*.env
+# Foundry
+contracts/out/
+contracts/cache/

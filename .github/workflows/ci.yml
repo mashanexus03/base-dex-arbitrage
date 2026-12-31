@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Lets you re-run everything (including the fork tests) from the Actions tab.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  chain:
+    name: Whole bot on a local chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: foundry-rs/foundry-toolchain@v1
+      # Real exchange contracts on Anvil, with lost blocks, re-orgs and lying
+      # providers. No network access or secret needed.
+      - run: |
+          anvil --chain-id 8453 --silent &
+          sleep 3
+          cargo test -p arb-base -- --ignored anvil_ --test-threads=1
+
+  contracts:
+    name: Solidity contracts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge build
+      # Unit tests only. Fork tests live in their own job below so that a
+      # missing RPC secret can never show up here as "passed".
+      - name: Unit tests (mocks, no network)
+        run: forge test -vv --no-match-path 'test/fork/*'
+
+  # Runs no test. It only decides whether the job below can run, so that a
+  # missing secret shows up as a skipped job and never as a green one.
+  fork-gate:
+    name: Is a Base RPC configured? (runs no tests)
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.rpc.outputs.configured }}
+    steps:
+      - name: Is the BASE_RPC_URL secret configured?
+        id: rpc
+        env:
+          CONFIGURED: ${{ secrets.BASE_RPC_URL != '' }}
+        run: |
+          echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          if [ "$CONFIGURED" != "true" ]; then
+            echo "::warning title=Base fork tests NOT RUN::The BASE_RPC_URL repository secret is not set (or not available to this run), so no fork test was executed. This is not a pass."
+            {
+              echo "### Base fork tests: NOT RUN"
+              echo "The \`BASE_RPC_URL\` secret is not available to this run, so the executor was **not** tested against real Base pools."
+              echo "The other green jobs use mocks and a local chain; none of them is a Base integration test."
+              echo "Add the secret under Settings > Secrets and variables > Actions, then re-run this workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  fork:
+    name: Base fork tests (skipped = NOT RUN, not a pass)
+    needs: fork-gate
+    if: needs.fork-gate.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Run fork tests against Base mainnet
+        env:
+          BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+          # Turns a missing URL into a failure instead of a skip.
+          FORK_TESTS_REQUIRED: "true"
+        run: |
+          set -eo pipefail
+          # Forge prints the fork URL on connection errors; GitHub masks the
+          # secret, and URLs are redacted here as a second line of defence.
+          forge test -vv --match-path 'test/fork/*' 2>&1 \
+            | sed -E 's#(https?|wss?)://[^ ;)]+#<redacted-url>#g' \
+            | tee "$RUNNER_TEMP/fork.log"
+          expected=$(grep -c 'function test_fork_' test/fork/ArbExecutorFork.t.sol)
+          passed=$(grep -c '^\[PASS\]' "$RUNNER_TEMP/fork.log" || true)
+          skipped=$(grep -c '^\[SKIP' "$RUNNER_TEMP/fork.log" || true)
+          echo "fork tests: expected $expected, passed $passed, skipped $skipped"
+          if [ "$skipped" -ne 0 ] || [ "$passed" -ne "$expected" ]; then
+            echo "::error title=Fork tests incomplete::expected $expected passed fork tests, got $passed passed and $skipped skipped"
+            exit 1
+          fi
+          {
+            echo "### Fork tests: RAN"
+            echo "$passed of $expected fork tests passed against a fork of Base mainnet."
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/fork.log"

@@ -1,0 +1,224 @@
+# Strategy settings for the Base worker. Copy to config.toml and adjust.
+#
+# Secrets and switches are NOT stored here; they come from environment variables
+# (.env.example is a template for them):
+#   WS_URL                   wss://... Base mainnet WebSocket endpoint      (or IPC_PATH)
+#   IPC_PATH                 /path/to/reth.ipc  (a local node; preferred once you run one)
+#   SHADOW_MODE              true (default) = simulate and log only; false = live trading
+#   EXECUTOR_ARTIFACT        contracts/out/ArbExecutor.sol/ArbExecutor.json (default)
+#   EXECUTOR_ADDRESS         live only: the deployed ArbExecutor
+#   PRIVATE_KEY              live only: key of the executor's owner (bot wallet).
+#                            Must NOT be set in shadow mode (arb run refuses).
+#   MAX_CONSECUTIVE_REVERTS  default 3
+#   MAX_PRIORITY_FEE_GWEI    default 1
+#   DAILY_GAS_BUDGET_ETH     default 0.01
+#                            (counts L2 gas AND Base's L1 data fee)
+#   FINAL_SIM_TIMEOUT_MS     live only, default 400: last eth_call of the exact tx at
+#                            `latest`; a revert, error or timeout aborts the send
+#   RECEIPT_TIMEOUT_S        live only, default 30: no receipt by then = counted as a revert
+#   PINNED_SEND              live only, default false: send pinned to the route pools' prices
+#                            via base_sendRawTransactionValidity, no pre-send eth_call
+#                            (not included = nothing paid; see docs/SAFETY.md 6d)
+#   PIN_VALID_BLOCKS         live only, default 5: blocks a pinned send stays valid
+#   SEQUENCER_URL            live only, default https://mainnet.base.org
+#   GAS_BUFFER_PCT           live only, default 25: gasCompensation = (L2 gas + L1 fee) x 1.25
+#   MAX_CANDIDATE_AGE_BLOCKS live only, default 2: skip candidates found more blocks ago
+#   SIM_BACKEND              default rpc: what runs the executor for each candidate.
+#                            rpc    = eth_call on the node (as before)
+#                            hybrid = shadow only: revm on this machine filters and ranks,
+#                                     eth_call checks its answers; see `arb report` section 7
+#                            revm   = revm only; in live mode this needs PINNED_SEND=true
+#   STATE_REFRESH_S          default 60 (10-600): how often revm's token code, lender
+#                            balances and Aerodrome fees are re-read
+#   PARITY_REJECTS_PER_HOUR  default 60: trades revm rejected that hybrid still checks
+#   RPC_MAX_RPS              default 0 (off); e.g. 10 on a free/small RPC plan
+#   RPC_MAX_RETRIES          default 10 (retries of rate-limited requests)
+#   RPC_RETRY_BACKOFF_MS     default 1000
+#   RPC_COMPUTE_UNITS_PER_SEC default 300 (your plan's CU/s)
+#   SUB_BUFFER               default 16384: log/header messages each subscription can hold
+#                            while the bot is busy (alloy's own default of 16 overflowed)
+#   PREFILTER_MIN_NET_ETH    overrides min_predicted_net_eth below
+#   SIM_WORKERS, SIM_QUEUE_CAPACITY  override sim_workers / sim_queue_capacity below
+#   VERIFY_HTTP_URL          https://... second provider, another company than WS_URL; checks the
+#                            first one. Live mode needs it, shadow mode should have it
+#   (its settings, and those of the other data checks, are in .env.example)
+#   BREAKER_STATE_FILE       live only: default state/breaker.json (create with `arb breaker init`)
+
+output_dir = "data"
+max_hops = 3                  # 2- and 3-hop cycles
+gas_units_estimate = 350000   # used until simulation gives a real number
+l1_fee_eth = 0.00002          # starting L1 data fee estimate; replaced by live GasPriceOracle readings
+priority_fee_gwei = 0.001
+profit_share_bps = 0              # live: bid this share (basis points) of the trade's net expected
+                                  # profit (after base-fee gas + L1 fee) as the priority fee:
+                                  # net_wei x bps / 10000 / gas_units per gas, never below
+                                  # priority_fee_gwei, never above MAX_PRIORITY_FEE_GWEI.
+                                  # 0 = flat priority_fee_gwei. Conservative start: 500 (5%).
+min_predicted_net_eth = 0.00001   # local pre-filter: only candidates whose predicted net after
+                                  # estimated L2 gas + L1 fee is at least this are simulated with
+                                  # eth_call (env PREFILTER_MIN_NET_ETH overrides). Negative values
+                                  # also simulate near misses (model check) at a high RPC cost.
+min_profit_eth = 0.0001           # live: required profit on top of gas
+eval_debounce_ms = 15
+v3_tick_window_words = 4
+max_candidates_per_eval = 4
+sim_workers = 8               # env SIM_WORKERS overrides
+sim_queue_capacity = 64       # candidates waiting for a worker; more are dropped (env SIM_QUEUE_CAPACITY)
+
+# Whether filter.bridge_pairs pools may be used as intermediate hops. When off
+# they are not traded at all (they may still be tracked to price a token).
+# Env ALLOW_MAJOR_BRIDGE_HOPS=true|false overrides.
+allow_major_bridge_hops = false
+
+# Which pools to trade through.
+[filter]
+min_liquidity_weth = 1.0      # ignore dust pools
+max_liquidity_weth = 0.0      # 0 = no cap; set e.g. 2000 to avoid the most contested pools
+deny_tokens = []              # fee-on-transfer / rebasing tokens go here
+deny_pools = []
+allow_pools = []              # if non-empty, ONLY these pools are used
+# Exclude whole token pairs (every DEX and fee tier), by symbol. Note that
+# cycles must start and end in a borrowable token (WETH, USDC), so denying
+# WETH/USDC also removes every 3-hop route that crosses between them.
+# Example for steering away from the most contested majors:
+#   deny_pairs = ["WETH/USDC", "WETH/cbBTC", "USDC/cbBTC"]
+deny_pairs = []
+allow_pairs = []              # if non-empty, ONLY these pairs are traded (see watch profiles below)
+bridge_pairs = []             # majors usable only as a hop inside a cycle (see below)
+
+# Named pool selections. Pick one with env WATCH_PROFILE=<name> (or
+# watch_profile = "<name>" here). Each list it sets replaces the [filter] one.
+# Pools below min_liquidity_weth are never tracked, profile or not.
+#
+# "longtail": split-DEX and long-tail pairs only; the saturated WETH/USDC and
+# WETH/cbBTC loops are left out. With ALLOW_MAJOR_BRIDGE_HOPS=true the majors
+# in bridge_pairs may connect them as a middle hop, but a cycle made only of
+# majors is never evaluated.
+[watch_profiles.longtail]
+allow_pairs = ["WETH/AERO", "AERO/cbBTC", "WETH/SPX", "WETH/DEGEN", "WETH/BRETT", "VIRTUAL/WETH", "VIRTUAL/USDC"]
+bridge_pairs = ["WETH/USDC", "USDC/USDbC", "DAI/USDC", "WETH/wstETH"]
+
+# Tokens. Pools are discovered for every pair. Symbols are checked on-chain at startup.
+# borrowable = flash-borrowed from Balancer to start a cycle; max_borrow in whole tokens.
+[[tokens]]
+symbol = "WETH"
+address = "0x4200000000000000000000000000000000000006"
+borrowable = true
+max_borrow = 50.0
+
+[[tokens]]
+symbol = "USDC"
+address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+borrowable = true
+max_borrow = 150000.0
+
+[[tokens]]
+symbol = "cbBTC"
+address = "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
+
+[[tokens]]
+symbol = "AERO"
+address = "0x940181a94A35A4569E4529A3CDfB74e38FD98631"
+
+[[tokens]]
+symbol = "DEGEN"
+address = "0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed"
+
+[[tokens]]
+symbol = "BRETT"
+address = "0x532f27101965dd16442E59d40670FaF5eBB142E4"
+
+[[tokens]]
+symbol = "VIRTUAL"
+address = "0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b"
+
+# Smaller, less crowded tokens (added 2026-12-18 after the first shadow run
+# found nothing catchable on the big pairs). Addresses from the Superchain
+# token list; the symbol is checked on-chain at startup and a non-borrowable
+# token that does not match is skipped with a warning. Fee-on-transfer tokens
+# would show up as reverted simulations; add them to deny_tokens if so.
+[[tokens]]
+symbol = "cbETH"
+address = "0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22"
+
+[[tokens]]
+symbol = "wstETH"
+address = "0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452"
+
+[[tokens]]
+symbol = "weETH"
+address = "0x4c94DE27c94962Dba6Ebb77924Ac54189db75EFA"
+
+[[tokens]]
+symbol = "rETH"
+address = "0xB6fe221Fe9EeF5aBa221c348bA20A1Bf5e73624c"
+
+[[tokens]]
+symbol = "tBTC"
+address = "0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b"
+
+[[tokens]]
+symbol = "USDbC"
+address = "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA"
+
+[[tokens]]
+symbol = "DAI"
+address = "0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb"
+
+[[tokens]]
+symbol = "MORPHO"
+address = "0xBAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842"
+
+[[tokens]]
+symbol = "AAVE"
+address = "0x63706e401c06ac8513145b7687A14804d17f814b"
+
+[[tokens]]
+symbol = "SEAM"
+address = "0x1C7a460413dD4e964f96D8dFC56E7223cE88CD85"
+
+[[tokens]]
+symbol = "OLAS"
+address = "0x54330d28ca3357F294334BDC454a032e7f353416"
+
+[[tokens]]
+symbol = "Mog"
+address = "0x2da56acb9ea78330f947bd57c54119debda7af71"
+
+[[tokens]]
+symbol = "SPX"
+address = "0x50dA645f148798F68EF2d7dB7C1CB22A6819bb2C"
+
+[[tokens]]
+symbol = "MRSMIGGLES"
+address = "0x31b28012f61fc3600e1c076bafc9fd997fb2da90"
+
+# DEXes.
+[[dexes]]
+name = "uniswap_v2"
+kind = "uni_v2"
+factory = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6"
+fee_bps = 30
+quoter = "0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24"   # Router02; only for quote checks
+
+[[dexes]]
+name = "aerodrome"
+kind = "aerodrome"
+factory = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
+include_stable = true
+
+[[dexes]]
+name = "uniswap_v3"
+kind = "uni_v3"
+factory = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
+fee_tiers = [100, 500, 3000, 10000]
+quoter = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"   # QuoterV2; only for quote checks
+
+[[dexes]]
+name = "pancakeswap_v3"
+kind = "uni_v3"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+fee_tiers = [100, 500, 2500, 10000]
+# No quoter, on purpose: these pools are NOT covered by the quote checks, and the
+# report says so. PancakeSwap's site publishes a QuoterV2 for Base, but nobody has
+# verified it on chain yet (docs/READINESS.md, "Quoters"). Do not fill it in before.

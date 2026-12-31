@@ -1,0 +1,11 @@
+[package]
+name = "arb-sui"
+description = "Placeholder for the future Sui worker (Programmable Transaction Blocks + hot-potato flash loans)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+arb-core = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
